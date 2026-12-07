@@ -1,0 +1,2 @@
+# /etc/conf.d/hostname
+hostname="newos"

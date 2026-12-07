@@ -128,14 +128,62 @@ static int entry_applies(const ite_t *e, const char *level)
     return rc_has(e->levels, level);
 }
 
+static void cmdline_softlevel(char *out, long cap)
+{
+    char cmd[512];
+    const char *p;
+    const char *key = "softlevel=";
+    long kl = 10;
+
+    out[0] = 0;
+    if (rc_read_file("/proc/cmdline", cmd, (long)sizeof(cmd)) <= 0)
+        return;
+    p = cmd;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n')
+            p++;
+        if (!*p)
+            break;
+        if (nstrncmp(p, key, (u64)kl) == 0) {
+            long n = 0;
+            p += kl;
+            while (p[n] && p[n] != ' ' && p[n] != '\t' && p[n] != '\n' && n < cap - 1)
+                n++;
+            for (long i = 0; i < n; i++)
+                out[i] = p[i];
+            out[n] = 0;
+            return;
+        }
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+            p++;
+    }
+}
+
+static int cmdline_has(const char *needle)
+{
+    char cmd[512];
+    if (rc_read_file("/proc/cmdline", cmd, (long)sizeof(cmd)) <= 0)
+        return 0;
+    return rc_has(cmd, needle);
+}
+
 int main(int argc, char **argv)
 {
     char level[RC_MAX_NAME] = "";
     long pid;
+    int single = 0;
 
-    for (int i = 1; i < argc; i++)
-        if (argv[i][0] != '-' && !*level)
+    for (int i = 1; i < argc; i++) {
+        if (nstrcmp(argv[i], "single") == 0 || nstrcmp(argv[i], "S") == 0 ||
+            nstrcmp(argv[i], "1") == 0)
+            single = 1;
+        else if (argv[i][0] != '-' && !*level)
             rc_trim_copy(level, argv[i], (long)sizeof(level));
+    }
+    if (!*level)
+        cmdline_softlevel(level, (long)sizeof(level));
+    if (cmdline_has(" single") || cmdline_has("single ") || cmdline_has("S "))
+        single = 1;
 
     nputs("openrc-init: NEWOS init (OpenRC service manager)\n");
 
@@ -148,6 +196,11 @@ int main(int argc, char **argv)
     rc_conf_load(RC_CONF_PATH);
 
     inittab_load();
+
+    if (single) {
+        nputs("openrc-init: single-user mode requested; skipping services\n");
+        goto console;
+    }
 
     /* 2. sysinit entries */
     for (int i = 0; i < s_tab_n; i++) {
@@ -189,6 +242,7 @@ int main(int argc, char **argv)
     /* /run/openrc/current belongs to openrc: it writes it as it enters each
      * runlevel, so no one else has to guess which level is now active. */
 
+console:
     /* 4. console supervision. Non-respawn entries run first, in file order:
      * SYS_WAITPID only takes an exact pid, so the blocking wait on a respawn
      * entry *is* the supervision, and anything placed after it would never

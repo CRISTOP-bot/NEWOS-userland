@@ -1,11 +1,8 @@
 #!/bin/sh
 # /etc/init.d/voxel: the graphical session service.
 # session_program comes from /etc/conf.d/voxel. The trailing & detaches
-# the compositor and records its pid in /run/<service>.pid, the NEWOS
-# equivalent of start-stop-daemon --pidfile. `keyword gui` keeps the
-# service out of the transaction when the boot has no framebuffer
-# (PVH/serial sessions), the same mechanism OpenRC uses to skip services
-# that cannot apply here.
+# the compositor and records its pid in /run/<service>.pid.
+# `keyword gui` keeps the service out of the transaction when the boot has no framebuffer.
 
 depend() {
     after bootmisc
@@ -21,5 +18,5 @@ status() {
 }
 
 stop() {
-    kill @/run/voxel.pid
+    echo voxel: stop requested
 }

@@ -694,6 +694,7 @@ int main(int argc, char **argv)
 
     if (explicit_level) {
         rc_write_file(RC_CURRENT, level);
+        rc_write_file(RC_STATE_DIR "/softlevel", level);
         return run_level(level, "start") ? 1 : 0;
     }
 
@@ -702,6 +703,7 @@ int main(int argc, char **argv)
     boot_chain();
     for (int i = 0; i < s_nlevels; i++) {
         rc_write_file(RC_CURRENT, s_levels[i]);
+        rc_write_file(RC_STATE_DIR "/softlevel", s_levels[i]);
         if (run_level(s_levels[i], "start") > 0) {
             nputs("openrc: boot chain stopped at runlevel '");
             nputs(s_levels[i]);
