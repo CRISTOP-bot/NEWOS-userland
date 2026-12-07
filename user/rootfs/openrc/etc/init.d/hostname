@@ -6,12 +6,8 @@ depend() {
 }
 
 start() {
-    if [ -n "$hostname" ]; then
-        hostname "$hostname"
-    else
-        hostname newos
-    fi
-    hostname > /run/openrc/hostname
+    /bin/hostname $hostname
+    /bin/hostname > /run/openrc/hostname
 }
 
 stop() {

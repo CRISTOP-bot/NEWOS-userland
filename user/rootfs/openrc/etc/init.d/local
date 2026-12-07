@@ -6,9 +6,6 @@ depend() {
 }
 
 start() {
-    if [ -x /etc/local.d/rc.local ]; then
-        /bin/sh /etc/local.d/rc.local
-    fi
     echo local: ok > /run/openrc/local.state
 }
 

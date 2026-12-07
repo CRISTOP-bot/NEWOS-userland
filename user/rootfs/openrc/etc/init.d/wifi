@@ -8,7 +8,6 @@ depend() {
 
 start() {
     echo "wifi: auto-connecting at boot"
-    wifi connect $wifi_ssid $wifi_pass $wifi_timeout
     wifi status
 }
 
