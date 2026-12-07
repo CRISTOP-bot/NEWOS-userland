@@ -1,9 +1,16 @@
-## System-wide nano configuration for NEWOS.
-## Installed as /usr/etc/nanorc; nano loads it before ~/.nanorc.
+## NEWOS /usr/etc/nanorc
+## Sensible defaults for the console (80x25 serial/VGA/fbcon).
 
 set autoindent
 set linenumbers
 set constantshow
+set indicator
+set smarthome
+set softwrap
+set tabsize 4
+set atblanks
+set afterends
+unset mouse
 
 ## ---------------------------------------------------------------------------
 ## C and C++
@@ -52,6 +59,26 @@ color blue "\$+[{(][a-zA-Z0-9_-]+[})]"
 color brightblue "^[^	].*:"
 color green "(^|[[:blank:]]+)#.*"
 color ,green "[[:space:]]+$"
+
+## ---------------------------------------------------------------------------
+## Python
+## ---------------------------------------------------------------------------
+syntax "python" "\.py$"
+comment "#"
+color brightblue "def [A-Za-z_0-9]+"
+color brightcyan "\<(and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|nonlocal|not|or|pass|raise|return|try|while|with|yield)\>"
+color brightgreen "\<(True|False|None)\>"
+color brightyellow ""([^"\]|\\.)*"|'([^'\]|\\.)*'"
+color cyan "(^|[[:blank:]])#.*"
+color ,green "[[:space:]]+$"
+
+## ---------------------------------------------------------------------------
+## Diff / patch
+## ---------------------------------------------------------------------------
+syntax "diff" "\.(diff|patch)$"
+color brightgreen "^\+.*"
+color brightred "^-.*"
+color brightcyan "^@@.*|^diff .*|^index .*|^--- .*|^\+\+\+ .*"
 
 ## ---------------------------------------------------------------------------
 ## nanorc files
