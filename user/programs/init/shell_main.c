@@ -383,14 +383,14 @@ static int read_line(void)
 /* Operator characters split into their own tokens when unquoted. */
 static int is_op(char c)
 {
-    return c == '|' || c == '<' || c == '>';
+    return c == '|' || c == '<' || c == '>' || c == ';';
 }
 
 /* tok_op[i] = 1 when args[i] came from an unquoted operator, so a quoted
  * "|" stays a plain word. Filled by tokenize(). */
 static u8 tok_op[MAX_ARGS + 2];
 
-/* Kind of an operator token: 1 "|", 2 "<", 3 ">", 4 ">>". */
+/* Kind of an operator token: 1 "|", 2 "<", 3 ">", 4 ">>", 5 ";". */
 static int op_kind(const char *s)
 {
     if (s[0] == '|' && !s[1])
@@ -401,6 +401,8 @@ static int op_kind(const char *s)
         return 3;
     if (s[0] == '>' && s[1] == '>' && !s[2])
         return 4;
+    if (s[0] == ';' && !s[1])
+        return 5;
     return 0;
 }
 
@@ -434,6 +436,7 @@ static int tokenize(char *ln, char *argv[], int max)
         char *word = ln;
         char *dst = ln, *src = ln;
         char quote = 0;
+        int stopped_op = 0;
         while (*src) {
             if (quote) {
                 if (*src == quote) {
@@ -450,6 +453,7 @@ static int tokenize(char *ln, char *argv[], int max)
             } else if (*src == ' ' || *src == '\t') {
                 break;
             } else if (is_op(*src)) {
+                stopped_op = 1;
                 break;             /* word stops at an operator token */
             } else {
                 *dst++ = *src++;
@@ -457,7 +461,7 @@ static int tokenize(char *ln, char *argv[], int max)
         }
         if (quote)
             return -1;             /* unmatched single/double quote */
-        if (dst < src)
+        if (dst < src || stopped_op)
             *dst = '\0';
         else if (*src == ' ' || *src == '\t')
             *src++ = '\0';
@@ -641,18 +645,18 @@ static int is_builtin_name(const char *s)
 
 /* Spawn an executable path while passing the original command argv. */
 static long spawn_path(const char *path, char **argv, int argc,
-                       int fdin, int fdout)
+                       int fdin, int fdout, int ferr)
 {
-    if (fdin < 0 && fdout < 0)
+    if (fdin < 0 && fdout < 0 && ferr < 0)
         return sys_spawn2(path, argv, argc);
-    return sys_spawn3(path, argv, argc, fdin, fdout);
+    return sys_spawn4(path, argv, argc, fdin, fdout, ferr);
 }
 
 /* Bare commands search native tools first, then installed GNU tools, then
  * BusyBox.  BusyBox's `--install` wants symlinks, which the VFS does not
  * provide, so nsh invokes the multi-call binary as `busybox <applet>` for
  * any name that is not a native or GNU command. */
-static long spawn_bin(char **argv, int argc, int fdin, int fdout)
+static long spawn_bin(char **argv, int argc, int fdin, int fdout, int ferr)
 {
     char path[256];
     const char *name = argv[0];
@@ -660,7 +664,7 @@ static long spawn_bin(char **argv, int argc, int fdin, int fdout)
 
     for (const char *p = name; *p; p++) {
         if (*p == '/')
-            return spawn_path(name, argv, argc, fdin, fdout);
+            return spawn_path(name, argv, argc, fdin, fdout, ferr);
     }
     if (nstrlen(name) > sizeof(path) - 10) {
         putf("nsh: command too long\n");
@@ -668,18 +672,18 @@ static long spawn_bin(char **argv, int argc, int fdin, int fdout)
     }
     nstrcpy(path, "/bin/");
     nstrcat(path, name);
-    pid = spawn_path(path, argv, argc, fdin, fdout);
+    pid = spawn_path(path, argv, argc, fdin, fdout, ferr);
     if (pid >= 0)
         return pid;
     nstrcpy(path, "/usr/bin/");
     nstrcat(path, name);
-    pid = spawn_path(path, argv, argc, fdin, fdout);
+    pid = spawn_path(path, argv, argc, fdin, fdout, ferr);
     if (pid >= 0)
         return pid;
     /* System administration tools ship in /sbin (OpenRC's home upstream). */
     nstrcpy(path, "/sbin/");
     nstrcat(path, name);
-    pid = spawn_path(path, argv, argc, fdin, fdout);
+    pid = spawn_path(path, argv, argc, fdin, fdout, ferr);
     if (pid >= 0)
         return pid;
 
@@ -693,7 +697,7 @@ static long spawn_bin(char **argv, int argc, int fdin, int fdout)
         for (int i = 1; i < argc; i++)
             bb_argv[n++] = argv[i];
         bb_argv[n] = (char *)0;
-        pid = spawn_path("/bin/busybox", bb_argv, n, fdin, fdout);
+        pid = spawn_path("/bin/busybox", bb_argv, n, fdin, fdout, ferr);
         if (pid >= 0)
             return pid;
     }
@@ -714,7 +718,7 @@ static int wait_rc(long pid)
 
 static int run_external(char **argv, int argc)
 {
-    long pid = spawn_bin(argv, argc, -1, -1);
+    long pid = spawn_bin(argv, argc, -1, -1, -1);
 
     if (pid < 0)
         return 127;
@@ -729,9 +733,10 @@ static void run_pipeline(char *args[], int n)
     int st_n[MAX_STAGES];
     long pid[MAX_STAGES];
     int pfd[MAX_STAGES][2];
-    const char *in_path = 0, *out_path = 0;
-    int append = 0, in_stage = -1, out_stage = -1;
-    int ns = 0, i, nstages, in_fd = -1, out_fd = -1;
+    const char *in_path = 0, *out_path = 0, *err_path = 0;
+    int append = 0, err_append = 0, err_to_stdout = 0;
+    int in_stage = -1, out_stage = -1, err_stage = -1;
+    int ns = 0, i, nstages, in_fd = -1, out_fd = -1, err_fd = -1;
 
     for (i = 0; i < MAX_STAGES; i++)
         pfd[i][0] = pfd[i][1] = -1;
@@ -739,6 +744,47 @@ static void run_pipeline(char *args[], int n)
     for (i = 0; i < n; i++) {
         int k = tok_op[i] ? op_kind(args[i]) : 0;
         if (!k) {
+            /* `1>`/`2>` prefix: a lone digit word before a `>` operator
+             * selects the stream (`2>&1` merges stderr into stdout). */
+            if ((nstrcmp(args[i], "1") == 0 || nstrcmp(args[i], "2") == 0) &&
+                i + 1 < n && tok_op[i + 1] &&
+                (op_kind(args[i + 1]) == 3 || op_kind(args[i + 1]) == 4)) {
+                int fdnum = args[i][0] - '0';
+                int opk = op_kind(args[i + 1]);
+                const char *target;
+
+                if (i + 2 >= n || tok_op[i + 2]) {
+                    putf("nsh: %s: missing file operand\n", args[i + 1]);
+                    return;
+                }
+                target = args[i + 2];
+                i += 2;
+                if (fdnum == 1) {
+                    if (out_path) {
+                        putf("nsh: only one '>' allowed\n");
+                        return;
+                    }
+                    out_path = target;
+                    append = (opk == 4);
+                    out_stage = ns;
+                } else if (nstrcmp(target, "&1") == 0) {
+                    if (err_path || err_to_stdout) {
+                        putf("nsh: only one '2>' allowed\n");
+                        return;
+                    }
+                    err_to_stdout = 1;
+                    err_stage = ns;
+                } else {
+                    if (err_path || err_to_stdout) {
+                        putf("nsh: only one '2>' allowed\n");
+                        return;
+                    }
+                    err_path = target;
+                    err_append = (opk == 4);
+                    err_stage = ns;
+                }
+                continue;
+            }
             if (st_n[ns] == MAX_ARGS) {
                 putf("nsh: too many arguments (maximum %d)\n", MAX_ARGS);
                 return;
@@ -816,6 +862,20 @@ static void run_pipeline(char *args[], int n)
         if (append)
             sys_lseek(out_fd, 0, SEEK_END);
     }
+    if (err_path) {
+        int oflags = O_WRITE | O_CREATE | (err_append ? O_APPEND : O_TRUNC);
+        err_fd = (int)sys_open(err_path, oflags);
+        if (err_fd < 0) {
+            putf("nsh: %s: cannot open for writing\n", err_path);
+            if (in_fd >= 0)
+                sys_close(in_fd);
+            if (out_fd >= 0)
+                sys_close(out_fd);
+            return;
+        }
+        if (err_append)
+            sys_lseek(err_fd, 0, SEEK_END);
+    }
     for (i = 1; i < nstages; i++) {
         if (sys_pipe(pfd[i - 1]) < 0) {
             putf("nsh: out of pipes\n");
@@ -826,7 +886,12 @@ static void run_pipeline(char *args[], int n)
         int fdin = (i == 0) ? in_fd : pfd[i - 1][0];
         int fdout = (i == nstages - 1) ? out_fd : pfd[i][1];
 
-        pid[i] = spawn_bin(st_av[i], st_n[i], fdin, fdout);
+        {
+            int ferr = -1;
+            if (err_stage == i)
+                ferr = err_to_stdout ? fdout : err_fd;
+            pid[i] = spawn_bin(st_av[i], st_n[i], fdin, fdout, ferr);
+        }
         if (pid[i] < 0) {
             /* Release the parent's pipe references before waiting. A child
              * may be blocked writing to a pipe whose reader was never
@@ -849,6 +914,10 @@ static void run_pipeline(char *args[], int n)
                 sys_close(out_fd);
                 out_fd = -1;
             }
+            if (err_fd >= 0) {
+                sys_close(err_fd);
+                err_fd = -1;
+            }
             while (--i >= 0)
                 sys_waitpid((pid_t)pid[i]);
             goto fail;
@@ -864,6 +933,8 @@ static void run_pipeline(char *args[], int n)
         sys_close(in_fd);
     if (out_fd >= 0)
         sys_close(out_fd);
+    if (err_fd >= 0)
+        sys_close(err_fd);
     for (i = 0; i < nstages; i++)
         wait_rc(pid[i]);
     return;
@@ -873,6 +944,8 @@ fail:
         sys_close(in_fd);
     if (out_fd >= 0)
         sys_close(out_fd);
+    if (err_fd >= 0)
+        sys_close(err_fd);
     for (i = 1; i < nstages; i++) {
         if (pfd[i - 1][0] >= 0)
             sys_close(pfd[i - 1][0]);
@@ -909,7 +982,7 @@ static void append_dec(char *out, long v)
  * /run/<service>.pid, the NEWOS equivalent of --pidfile. */
 static int run_detached(char **args, int n)
 {
-    long pid = spawn_bin(args, n, -1, -1);
+    long pid = spawn_bin(args, n, -1, -1, -1);
     char path[96];
     char body[32];
 
@@ -938,6 +1011,34 @@ static int run_detached(char **args, int n)
  * by the interactive loop, the boot script (run_script) and the OpenRC
  * service interpreter (run_service_script). Returns the shell's exit code
  * for that line (0 for builtins). */
+/* Run one `;`-free token list: pipeline if it has operators, a builtin
+ * otherwise. args/tok_op are 0-based here (see exec_line). */
+static int exec_simple(char **args, int n)
+{
+    int ops = 0;
+    for (int i = 0; i < n; i++)
+        if (tok_op[i])
+            ops = 1;
+    if (ops) {
+        run_pipeline(args, n);
+        return 0;
+    } else if (nstrcmp(args[0], "exit") == 0) {
+        nputs("Bye.\n");
+        sys_exit(0);
+    } else if (nstrcmp(args[0], "cd") == 0) {
+        return builtin_cd(n, args);
+    } else if (nstrcmp(args[0], "help") == 0) {
+        builtin_help();
+    } else if (nstrcmp(args[0], "history") == 0) {
+        builtin_history();
+    } else if (nstrcmp(args[0], "clear") == 0) {
+        builtin_clear();
+    } else {
+        return run_external(args, n);
+    }
+    return 0;
+}
+
 static int exec_line(char *ln)
 {
     static char *args[MAX_ARGS + 1];
@@ -961,28 +1062,39 @@ static int exec_line(char *ln)
     if (detached)
         return run_detached(args, n);
 
-    int ops = 0;
-    for (int i = 0; i < n; i++)
-        if (tok_op[i])
-            ops = 1;
-    if (ops) {
-        run_pipeline(args, n);
-        return 0;
-    } else if (nstrcmp(args[0], "exit") == 0) {
-        nputs("Bye.\n");
-        sys_exit(0);
-    } else if (nstrcmp(args[0], "cd") == 0) {
-        return builtin_cd(n, args);
-    } else if (nstrcmp(args[0], "help") == 0) {
-        builtin_help();
-    } else if (nstrcmp(args[0], "history") == 0) {
-        builtin_history();
-    } else if (nstrcmp(args[0], "clear") == 0) {
-        builtin_clear();
-    } else {
-        return run_external(args, n);
+    /* `cmd1; cmd2`: run each `;`-separated segment in order. Segments are
+     * copied to the front of tok_op/args so run_pipeline sees a 0-based
+     * token stream; the originals are restored afterwards. */
+    {
+        int has_semi = 0;
+        for (int i = 0; i < n; i++)
+            if (tok_op[i] && op_kind(args[i]) == 5)
+                has_semi = 1;
+        if (has_semi) {
+            static u8 saved_op[MAX_ARGS + 2];
+            static char *seg[MAX_ARGS + 1];
+            int rc = 0, start = 0;
+
+            for (int i = 0; i <= n; i++) {
+                if (i < n && !(tok_op[i] && op_kind(args[i]) == 5))
+                    continue;
+                if (i > start) {
+                    int m = i - start;
+                    for (int j = 0; j < m; j++) {
+                        seg[j] = args[start + j];
+                        saved_op[j] = tok_op[start + j];
+                    }
+                    seg[m] = 0;
+                    for (int j = 0; j < m; j++)
+                        tok_op[j] = saved_op[j];
+                    rc = exec_simple(seg, m);
+                }
+                start = i + 1;
+            }
+            return rc;
+        }
     }
-    return 0;
+    return exec_simple(args, n);
 }
 
 /* Execute a file of commands. Returns 0 normally, -1 when `path` is absent

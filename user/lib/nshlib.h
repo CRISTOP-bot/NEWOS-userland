@@ -92,6 +92,8 @@ long sys_audio_write(long handle, const void *pcm, u32 bytes);
 long sys_audio_close(long handle);
 long sys_pipe(int fds[2]);
 long sys_spawn3(const char *path, char **argv, int argc, int fdin, int fdout);
+long sys_spawn4(const char *path, char **argv, int argc, int fdin, int fdout,
+                int ferr);
 void sys_exit(int code);
 
 /* --- strings ----------------------------------------------------------- */

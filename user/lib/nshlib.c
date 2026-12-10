@@ -25,6 +25,13 @@
     __asm__ __volatile__( \
     "int $0x80" : "=a"(r) : "a"(nr), "D"((long)(a)), "S"((long)(b)), \
     "d"((long)(c)), "r"(_x10) : "memory"); r; })
+#define SYSC6(nr, a, b, c, d, e, g) ({ long r; \
+    register long _x10 __asm__("r10") = (long)(d); \
+    register long _x8 __asm__("r8") = (long)(e); \
+    register long _x9 __asm__("r9") = (long)(g); \
+    __asm__ __volatile__( \
+    "int $0x80" : "=a"(r) : "a"(nr), "D"((long)(a)), "S"((long)(b)), \
+    "d"((long)(c)), "r"(_x10), "r"(_x8), "r"(_x9) : "memory"); r; })
 #define SYSC5(nr, a, b, c, d, e) ({ long r; \
     register long _x10 __asm__("r10") = (long)(d); \
     register long _x8 __asm__("r8") = (long)(e); \
@@ -289,6 +296,12 @@ long sys_pipe(int fds[2])
 long sys_spawn3(const char *path, char **argv, int argc, int fdin, int fdout)
 {
     return SYSC5(SYS_SPAWN3, path, argv, argc, fdin, fdout);
+}
+
+long sys_spawn4(const char *path, char **argv, int argc, int fdin, int fdout,
+                int ferr)
+{
+    return SYSC6(SYS_SPAWN4, path, argv, argc, fdin, fdout, ferr);
 }
 
 void sys_exit(int code)
