@@ -19,6 +19,8 @@
 #if defined(__has_include)
 #  if __has_include(<newos/syscall_abi.h>)
 #    include <newos/syscall_abi.h>
+#  elif __has_include(<abi/syscall_abi.h>)
+#    include <abi/syscall_abi.h>
 #  else
 #    include "../../abi/syscall_abi.h"
 #  endif
