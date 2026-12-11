@@ -5,6 +5,7 @@
  * Added: 2026-10-17
  */
 #include "../include/stdio.h"
+#include "../include/ctype.h"
 #include "../include/string.h"
 #include "../include/stdlib.h"
 #include "../include/errno.h"
@@ -775,6 +776,285 @@ int sprintf(char *dst, const char *fmt, ...)
     int r;
     va_start(ap, fmt);
     r = vsprintf(dst, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+/* --- sscanf --------------------------------------------------------------
+ *
+ * Integer-only input side of the scanf family: %d %i %u %x %X %o %c %s and
+ * %%, with optional field width, '*' assignment suppression, and the same
+ * hh/h/l/ll/z/j/t length modifiers the printf engine above uses.
+ * Whitespace follows C: a whitespace directive skips any amount of input
+ * whitespace (possibly none), most conversions skip leading input
+ * whitespace, and %c is the exception that copies the next characters
+ * verbatim.
+ *
+ * %f/%e/%g/%a (and anything else, such as %p, %n or %[) are unsupported:
+ * NEWOS libc's stdio.c is compiled -mgeneral-regs-only and integer-only
+ * on the input side, so scanning stops at such a directive and returns
+ * the number of assignments already made (0 if it comes first). */
+
+static int scan_digit_val(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+int vsscanf(const char *str, const char *fmt, va_list ap)
+{
+    const char *src;
+    int assigned = 0;
+
+    if (!str || !fmt)
+        return EOF;
+    src = str;
+    while (*fmt) {
+        int suppress = 0;
+        long width = -1;
+        int lenmod = 0;
+        char conv;
+
+        if (isspace((unsigned char)*fmt)) {
+            while (isspace((unsigned char)*fmt))
+                fmt++;
+            while (isspace((unsigned char)*src))
+                src++;
+            continue;
+        }
+        if (*fmt != '%') {
+            if (*src == '\0')
+                return assigned ? assigned : EOF;
+            if (*src != *fmt)
+                return assigned;
+            src++;
+            fmt++;
+            continue;
+        }
+        fmt++;
+        if (*fmt == '*') {
+            suppress = 1;
+            fmt++;
+        }
+        if (*fmt >= '0' && *fmt <= '9') {
+            width = 0;
+            while (*fmt >= '0' && *fmt <= '9') {
+                width = width * 10 + (*fmt - '0');
+                fmt++;
+            }
+        }
+        for (;;) {
+            char lm = *fmt;
+            int next = lenmod;
+
+            if (lm == 'h')
+                next = (lenmod == 2) ? 1 : 2;      /* hh then h */
+            else if (lm == 'l')
+                next = (lenmod == 3) ? 4 : 3;      /* ll then l */
+            else if (lm == 'z' || lm == 'j' || lm == 't')
+                next = 5;                          /* all 64-bit here */
+            else if (lm == 'L')
+                next = 8;                          /* long double */
+            else
+                break;
+            lenmod = next;
+            fmt++;
+        }
+        conv = *fmt;
+        if (!conv)
+            break;      /* format ended right after the modifiers */
+        fmt++;
+
+        if (conv == '%') {
+            while (isspace((unsigned char)*src))
+                src++;
+            if (*src == '\0')
+                return assigned ? assigned : EOF;
+            if (*src != '%')
+                return assigned;
+            src++;
+            continue;
+        }
+
+        if (conv == 'c') {
+            long want = (width < 0) ? 1 : width;
+            char *dst = NULL;
+            long n = 0;
+
+            if (!suppress)
+                dst = va_arg(ap, char *);
+            if (want == 0)
+                continue;
+            if (*src == '\0')
+                return assigned ? assigned : EOF;
+            while (n < want && *src) {
+                if (dst)
+                    dst[n] = *src;
+                src++;
+                n++;
+            }
+            if (!suppress)
+                assigned++;
+            continue;
+        }
+
+        if (conv == 's') {
+            char *dst = NULL;
+            long n = 0;
+
+            while (isspace((unsigned char)*src))
+                src++;
+            if (*src == '\0')
+                return assigned ? assigned : EOF;
+            if (!suppress)
+                dst = va_arg(ap, char *);
+            while (*src && !isspace((unsigned char)*src) &&
+                   (width < 0 || n < width)) {
+                if (dst)
+                    dst[n] = *src;
+                src++;
+                n++;
+            }
+            if (n == 0)
+                return assigned;
+            if (dst)
+                dst[n] = '\0';
+            if (!suppress)
+                assigned++;
+            continue;
+        }
+
+        if (conv == 'd' || conv == 'i' || conv == 'u' ||
+            conv == 'x' || conv == 'X' || conv == 'o') {
+            const char *p;
+            long rem = width;   /* < 0: no field limit */
+            unsigned long long uv = 0;
+            int neg = 0;
+            int ndigits = 0;
+            int base;
+
+            while (isspace((unsigned char)*src))
+                src++;
+            if (*src == '\0')
+                return assigned ? assigned : EOF;
+            p = src;
+            if (rem != 0 && (*p == '+' || *p == '-')) {
+                neg = (*p == '-');
+                p++;
+                if (rem > 0)
+                    rem--;
+            }
+            if (conv == 'o')
+                base = 8;
+            else if (conv == 'x' || conv == 'X')
+                base = 16;
+            else if (conv == 'i' && p[0] == '0' &&
+                     (p[1] == 'x' || p[1] == 'X'))
+                base = 16;
+            else if (conv == 'i' && p[0] == '0')
+                base = 8;
+            else
+                base = 10;
+            /* A 0x prefix counts only when a hex digit follows it inside
+             * the field width; otherwise the leading 0 alone is the item
+             * (e.g. %x on "0x" yields 0 and leaves "x" unread). */
+            if (base == 16 && p[0] == '0' &&
+                (p[1] == 'x' || p[1] == 'X') &&
+                (rem < 0 || rem > 2) &&
+                scan_digit_val((unsigned char)p[2]) >= 0) {
+                p += 2;
+                if (rem > 0)
+                    rem -= 2;
+            }
+            while (*p && rem != 0) {
+                int v = scan_digit_val((unsigned char)*p);
+
+                if (v < 0 || v >= base)
+                    break;
+                uv = uv * (unsigned)base + (unsigned)v;
+                p++;
+                if (rem > 0)
+                    rem--;
+                ndigits++;
+            }
+            if (ndigits == 0)
+                return assigned;
+            src = p;
+            if (!suppress) {
+                if (conv == 'd' || conv == 'i') {
+                    unsigned long long sv = neg ? 0ULL - uv : uv;
+
+                    if (lenmod == 1) {
+                        signed char *d = va_arg(ap, signed char *);
+
+                        *d = (signed char)sv;
+                    } else if (lenmod == 2) {
+                        short *d = va_arg(ap, short *);
+
+                        *d = (short)sv;
+                    } else if (lenmod == 0) {
+                        int *d = va_arg(ap, int *);
+
+                        *d = (int)sv;
+                    } else if (lenmod == 3) {
+                        long *d = va_arg(ap, long *);
+
+                        *d = (long)sv;
+                    } else {
+                        long long *d = va_arg(ap, long long *);
+
+                        *d = (long long)sv;
+                    }
+                } else {
+                    unsigned long long v = neg ? 0ULL - uv : uv;
+
+                    if (lenmod == 1) {
+                        unsigned char *d = va_arg(ap, unsigned char *);
+
+                        *d = (unsigned char)v;
+                    } else if (lenmod == 2) {
+                        unsigned short *d = va_arg(ap, unsigned short *);
+
+                        *d = (unsigned short)v;
+                    } else if (lenmod == 0) {
+                        unsigned int *d = va_arg(ap, unsigned int *);
+
+                        *d = (unsigned int)v;
+                    } else if (lenmod == 3) {
+                        unsigned long *d = va_arg(ap, unsigned long *);
+
+                        *d = (unsigned long)v;
+                    } else {
+                        unsigned long long *d =
+                            va_arg(ap, unsigned long long *);
+
+                        *d = v;
+                    }
+                }
+                assigned++;
+            }
+            continue;
+        }
+
+        /* Float conversions and any other unsupported directive: stop
+         * here and report the assignments made so far. */
+        return assigned;
+    }
+    return assigned;
+}
+
+int sscanf(const char *str, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = vsscanf(str, fmt, ap);
     va_end(ap);
     return r;
 }

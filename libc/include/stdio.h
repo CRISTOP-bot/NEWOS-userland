@@ -18,7 +18,11 @@
  *
  * FILE streams are thin fd wrappers (no user-space buffering): fread
  * and fwrite map straight onto read/write/lseek. setvbuf is accepted and
- * ignored because there is nothing to size. */
+ * ignored because there is nothing to size.
+ *
+ * sscanf/vsscanf are integer-only: %d %i %u %x %X %o %c %s %% with widths,
+ * '*' suppression and printf's length modifiers. %f/%g etc. are unsupported
+ * and simply stop the scan (see libc/src/stdio.c). */
 
 #include "stddef.h"
 
@@ -47,6 +51,8 @@ int vsnprintf(char *dst, size_t n, const char *fmt, va_list ap);
 int snprintf(char *dst, size_t n, const char *fmt, ...);
 int sprintf(char *dst, const char *fmt, ...);
 int vsprintf(char *dst, const char *fmt, va_list ap);
+int vsscanf(const char *str, const char *fmt, va_list ap);
+int sscanf(const char *str, const char *fmt, ...);
 int vfprintf(FILE *f, const char *fmt, va_list ap);
 int fprintf(FILE *f, const char *fmt, ...);
 
