@@ -105,12 +105,10 @@ int main(int argc, char **argv)
 
         nstrcpy(script, RC_INITD_DIR "/");
         nstrcat(script, svc);
-        if (!rc_file_exists(script)) {
-            nputs("rc-update: no such init script: ");
-            nputs(script);
-            nputc('\n');
-            return 1;
-        }
+        /* Only `add` needs the script to exist. `del` must also be able to
+         * remove a stale entry whose init script was deleted after the
+         * service was added to the runlevel (`show` reports those as
+         * "missing init script"), otherwise the entry can never go. */
         nstrcpy(dir, RC_RUNLEVEL_DIR "/");
         nstrcat(dir, level);
         nstrcpy(entry, dir);
@@ -118,6 +116,12 @@ int main(int argc, char **argv)
         nstrcat(entry, svc);
 
         if (nstrcmp(cmd, "add") == 0) {
+            if (!rc_file_exists(script)) {
+                nputs("rc-update: no such init script: ");
+                nputs(script);
+                nputc('\n');
+                return 1;
+            }
             if (rc_file_exists(entry)) {
                 nputs("rc-update: ");
                 nputs(svc);

@@ -13,8 +13,12 @@
  *
  * State comes from /run/openrc/<level>/<svc>, written by /sbin/openrc when
  * a service starts (runlevel + CMOS stamp, plus the pid of a detached
- * service); nothing here is canned. Services that are started but are not
- * members of the reported runlevel are listed separately, as upstream does.
+ * service); nothing here is canned. A detached service whose recorded pid
+ * is no longer running is reported "crashed", as upstream does; the
+ * liveness comes from one SYS_PS snapshot (pid absent from the table, or
+ * present in the EXITED state), never from sys_kill, which here is
+ * SIGKILL-strength. Services that are started but are not members of the
+ * reported runlevel are listed separately, as upstream does.
  */
 
 #include "../librc/librc.h"
@@ -22,6 +26,34 @@
 static char s_level[RC_MAX_NAME];
 static rc_service_t s_list[RC_MAX_SERVICES];
 static int s_cnt;
+
+/* One SYS_PS snapshot per run (rc-status is a short-lived reader, so a
+ * service starting mid-report cannot skew the classification). The kernel
+ * caps the table at 32 records: a full table proves presence but not
+ * absence, so a missing pid then stays "unknown" instead of "crashed". */
+static struct nsh_proc s_ps[32];
+static long s_ps_n = -1;            /* -1: SYS_PS failed, nothing proven */
+
+static void ps_snapshot(void)
+{
+    if (s_ps_n >= 0)
+        return;
+    s_ps_n = sys_ps(s_ps, (u64)sizeof(s_ps));
+}
+
+/* 1 when `pid` runs, 0 when it is provably dead (EXITED, or absent from a
+ * non-full table), -1 when the snapshot cannot prove either way. */
+static int pid_liveness(long pid)
+{
+    ps_snapshot();
+    if (s_ps_n < 0)
+        return -1;
+    for (long i = 0; i < s_ps_n; i++) {
+        if (s_ps[i].pid == (s64)pid)
+            return s_ps[i].state == 2 ? 0 : 1;   /* 2 == EXITED (ABI) */
+    }
+    return s_ps_n >= 32 ? -1 : 0;
+}
 
 static void print_state(const rc_service_t *svc, const char *state_dir)
 {
@@ -35,8 +67,19 @@ static void print_state(const rc_service_t *svc, const char *state_dir)
     nstrcat(path, "/");
     nstrcat(path, svc->name);
     if (rc_read_file(path, body, (long)sizeof(body)) > 0) {
+        char pid[32];
+
+        rc_state_field(body, "pid=", pid, (long)sizeof(pid));
         state = "started";
         color = "\x1B[1;32m";
+        /* A detached service whose daemon died on its own still has its
+         * state record; upstream calls that "crashed", not "started".
+         * Synchronous services record no pid, so nothing can be proven
+         * about them and they keep reporting "started". */
+        if (*pid && pid_liveness(natoi(pid)) == 0) {
+            state = "crashed";
+            color = "\x1B[1;31m";
+        }
     } else if (svc->has_start) {
         state = "stopped";
         color = "\x1B[1;31m";
@@ -52,7 +95,7 @@ static void print_state(const rc_service_t *svc, const char *state_dir)
     nputs(color);
     nputs(state);
     nputs("\x1B[0m ]");
-    if (nstrcmp(state, "started") == 0) {
+    if (nstrcmp(state, "started") == 0 || nstrcmp(state, "crashed") == 0) {
         char pid[32];
 
         /* The full record (pid, runlevel, CMOS start stamp) stays in the
