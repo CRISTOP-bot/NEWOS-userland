@@ -390,6 +390,20 @@ static int is_op(char c)
  * "|" stays a plain word. Filled by tokenize(). */
 static u8 tok_op[MAX_ARGS + 2];
 
+/* Exit code of the last executed command/pipeline/builtin (`$?`), 0 at
+ * startup. Updated by exec_simple()/exec_segment(); tokenize() expands an
+ * unquoted `$?` from it while building each word. */
+static int last_status;
+
+/* Result of the in-flight pipeline: run_pipeline() presets this to 1,
+ * run_pipeline_body() overwrites it with the last stage's code on success
+ * and with 127 when a stage cannot be spawned, so every early error
+ * return inside the body keeps the preset 1. */
+static int pipeline_status;
+
+/* Word tokens built by tokenize() (operator tokens use opsym there). */
+static char tok_word[MAX_ARGS + 2][LINE_MAX];
+
 /* Kind of an operator token: 1 "|", 2 "<", 3 ">", 4 ">>", 5 ";". */
 static int op_kind(const char *s)
 {
@@ -433,39 +447,73 @@ static int tokenize(char *ln, char *argv[], int max)
             argv[n++] = op;
             continue;
         }
-        char *word = ln;
-        char *dst = ln, *src = ln;
+        /* Words are built in tok_word[n], not compacted in ln: expanding
+         * `$?` to a decimal (e.g. 127) can grow a word past its source
+         * bytes, which in-place compaction could not hold safely. */
+        char *word = tok_word[n];
+        char *dst = word, *src = ln;
         char quote = 0;
-        int stopped_op = 0;
         while (*src) {
             if (quote) {
                 if (*src == quote) {
                     quote = 0;
                     src++;
                 } else {
+                    if (dst >= word + LINE_MAX - 1)
+                        return -1;
                     *dst++ = *src++;
                 }
             } else if (*src == '\'' || *src == '"') {
                 quote = *src++;
             } else if (*src == '\\' && src[1]) {
                 src++;
+                if (dst >= word + LINE_MAX - 1)
+                    return -1;
                 *dst++ = *src++;
+            } else if (*src == '$' && src[1] == '?') {
+                /* Unquoted `$?`: expand to last_status. The quote branch
+                 * above keeps a quoted '$?' literal, and the backslash
+                 * branch above keeps an escaped `\$?` literal. */
+                long v = last_status;
+                unsigned long mag;
+                char rev[24];
+                int rn = 0;
+
+                src += 2;
+                if (v < 0) {
+                    if (dst >= word + LINE_MAX - 1)
+                        return -1;
+                    *dst++ = '-';
+                    mag = (unsigned long)(-v);
+                } else {
+                    mag = (unsigned long)v;
+                }
+                if (mag == 0)
+                    rev[rn++] = '0';
+                while (mag > 0) {
+                    rev[rn++] = (char)('0' + (mag % 10));
+                    mag /= 10;
+                }
+                while (rn > 0) {
+                    if (dst >= word + LINE_MAX - 1)
+                        return -1;
+                    *dst++ = rev[--rn];
+                }
             } else if (*src == ' ' || *src == '\t') {
                 break;
             } else if (is_op(*src)) {
-                stopped_op = 1;
                 break;             /* word stops at an operator token */
             } else {
+                if (dst >= word + LINE_MAX - 1)
+                    return -1;
                 *dst++ = *src++;
             }
         }
         if (quote)
             return -1;             /* unmatched single/double quote */
-        if (dst < src || stopped_op)
-            *dst = '\0';
-        else if (*src == ' ' || *src == '\t')
-            *src++ = '\0';
-        /* Leave an operator in place for the next token iteration. */
+        *dst = '\0';
+        /* ln is left on the space/operator that ended the word; the next
+         * iteration skips blanks or emits the operator token. */
         tok_op[n] = 0;
         argv[n++] = word;
         ln = src;
@@ -499,7 +547,7 @@ static int builtin_history(void)
 static int builtin_help(void)
 {
     nputs("nsh - NEWOS " NEWOS_VERSION " shell\n");
-    nputs("builtins: cd, exit, help, history, clear\n");
+    nputs("builtins: cd, exit, help, history, clear, command\n");
     nputs("/bin: ls cat echo mkdir rmdir rm mv touch pwd clear uname\n");
     nputs("       hostname whoami id date uptime ps kill sleep free\n");
     nputs("       df wc head grep find sort hello img vid voxel\n");
@@ -511,6 +559,7 @@ static int builtin_help(void)
     nputs("nano: GNU nano (Ctrl+O save, Ctrl+X exit)\n");
     nputs("tcc: Tiny C Compiler; 'tcc -c file.c -o file.o' needs no SDK\n");
     nputs("pipes: cmd1 | cmd2    redirect: cmd > f, cmd >> f, cmd < f\n");
+    nputs("command -v NAME prints NAME's path; $? is the last exit code\n");
     nputs("GUI: boot with gui=1, installed session=gui, or run voxel\n");
     nputs("boot: init=<path> gui=0/1 headless=1 test_mode=1\n");
     nputs("keys: Ctrl+A/E line ends, Ctrl+U/W/K cut, Ctrl+Y/V paste,\n");
@@ -640,7 +689,7 @@ static int is_builtin_name(const char *s)
 {
     return nstrcmp(s, "cd") == 0 || nstrcmp(s, "exit") == 0 ||
            nstrcmp(s, "help") == 0 || nstrcmp(s, "history") == 0 ||
-           nstrcmp(s, "clear") == 0;
+           nstrcmp(s, "clear") == 0 || nstrcmp(s, "command") == 0;
 }
 
 /* Spawn an executable path while passing the original command argv. */
@@ -650,6 +699,128 @@ static long spawn_path(const char *path, char **argv, int argc,
     if (fdin < 0 && fdout < 0 && ferr < 0)
         return sys_spawn2(path, argv, argc);
     return sys_spawn4(path, argv, argc, fdin, fdout, ferr);
+}
+
+static int file_exists(const char *path)
+{
+    long fd = sys_open(path, O_READ);
+
+    if (fd < 0)
+        return 0;
+    sys_close((int)fd);
+    return 1;
+}
+
+/* 1 when `name` is a BusyBox applet. Spawns `/bin/busybox --list` with its
+ * stdout on a pipe and matches whole lines, draining the pipe to EOF even
+ * after a match so the child never blocks on a full pipe. */
+static int busybox_applet_exists(const char *name)
+{
+    char *bb_argv[3];
+    int pfd[2];
+    long pid;
+    char buf[64];
+    char tok[256];
+    int toklen = 0;
+    int overflow = 0;
+    int found = 0;
+    long namelen = (long)nstrlen(name);
+
+    bb_argv[0] = (char *)"busybox";
+    bb_argv[1] = (char *)"--list";
+    bb_argv[2] = (char *)0;
+    if (sys_pipe(pfd) < 0)
+        return 0;
+    pid = spawn_path("/bin/busybox", bb_argv, 2, -1, pfd[1], -1);
+    if (pid < 0) {
+        sys_close(pfd[0]);
+        sys_close(pfd[1]);
+        return 0;
+    }
+    sys_close(pfd[1]);
+    for (;;) {
+        long rd = sys_read(pfd[0], buf, sizeof(buf));
+        long i;
+
+        if (rd <= 0)
+            break;
+        for (i = 0; i < rd; i++) {
+            char c = buf[i];
+
+            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
+                if (!overflow && toklen == namelen &&
+                    nstrncmp(tok, name, (u64)toklen) == 0)
+                    found = 1;
+                toklen = 0;
+                overflow = 0;
+            } else if (toklen < (int)sizeof(tok) - 1) {
+                tok[toklen++] = c;
+            } else {
+                overflow = 1;
+            }
+        }
+    }
+    if (!found && !overflow && toklen > 0 && toklen == namelen &&
+        nstrncmp(tok, name, (u64)toklen) == 0)
+        found = 1;
+    sys_close(pfd[0]);
+    (void)sys_waitpid((pid_t)pid);
+    return found;
+}
+
+/* `command -v NAME`: print where NAME resolves, mirroring spawn_bin()'s
+ * search order (builtin, /bin, /usr/bin, /sbin, then the BusyBox applet
+ * fallback). Returns 0 when every NAME was found, 1 otherwise; a name
+ * that is not found prints nothing. A NAME containing '/' is checked as
+ * the path it spells, exactly as spawn_bin() spawns it. */
+static int builtin_command(int argc, char **argv)
+{
+    int all_found = 1;
+    int i;
+
+    if (argc < 3 || nstrcmp(argv[1], "-v") != 0) {
+        nputs("usage: command -v NAME\n");
+        return 1;
+    }
+    for (i = 2; i < argc; i++) {
+        const char *name = argv[i];
+        int found = 0;
+
+        if (is_builtin_name(name)) {
+            putf("%s\n", name);
+            found = 1;
+        } else if (nstrchr(name, '/') != 0) {
+            if (file_exists(name)) {
+                putf("%s\n", name);
+                found = 1;
+            }
+        } else {
+            static const char *const dirs[3] = {
+                "/bin/", "/usr/bin/", "/sbin/"
+            };
+            int d;
+
+            for (d = 0; d < 3 && !found; d++) {
+                char path[256];
+
+                if (nstrlen(name) + nstrlen(dirs[d]) >= sizeof(path))
+                    continue;
+                nstrcpy(path, dirs[d]);
+                nstrcat(path, name);
+                if (file_exists(path)) {
+                    putf("%s\n", path);
+                    found = 1;
+                }
+            }
+            if (!found && busybox_applet_exists(name)) {
+                putf("/bin/busybox %s\n", name);
+                found = 1;
+            }
+        }
+        if (!found)
+            all_found = 0;
+    }
+    return all_found ? 0 : 1;
 }
 
 /* Bare commands search native tools first, then installed GNU tools, then
@@ -726,8 +897,10 @@ static int run_external(char **argv, int argc)
 }
 
 /* Run `args` when it contains operators: parse stages + redirections,
- * wire pipes, spawn every stage, then reap. */
-static void run_pipeline(char *args[], int n)
+ * wire pipes, spawn every stage, then reap. Sets pipeline_status: the
+ * last stage's code on success, 127 when a stage cannot be spawned, and
+ * the preset 1 left by run_pipeline() on every early error return. */
+static void run_pipeline_body(char *args[], int n)
 {
     static char *st_av[MAX_STAGES][MAX_ARGS + 1];
     int st_n[MAX_STAGES];
@@ -920,6 +1093,7 @@ static void run_pipeline(char *args[], int n)
             }
             while (--i >= 0)
                 sys_waitpid((pid_t)pid[i]);
+            pipeline_status = 127;         /* stage failed to spawn */
             goto fail;
         }
     }
@@ -936,7 +1110,7 @@ static void run_pipeline(char *args[], int n)
     if (err_fd >= 0)
         sys_close(err_fd);
     for (i = 0; i < nstages; i++)
-        wait_rc(pid[i]);
+        pipeline_status = wait_rc(pid[i]); /* pipeline code = last stage */
     return;
 
 fail:
@@ -956,6 +1130,14 @@ fail:
 
 /* One command line: builtins run here, everything else is spawned. Shared
  * by the interactive loop and the boot script (see run_script). */
+/* Pipeline wrapper returning pipeline_status (see run_pipeline_body). */
+static int run_pipeline(char *args[], int n)
+{
+    pipeline_status = 1;
+    run_pipeline_body(args, n);
+    return pipeline_status;
+}
+
 /* Append `v` as decimal to `out` (no printf in the freestanding lib). */
 static void append_dec(char *out, long v)
 {
@@ -1016,30 +1198,38 @@ static int run_detached(char **args, int n)
 static int exec_simple(char **args, int n)
 {
     int ops = 0;
+    int rc = 0;
+
     for (int i = 0; i < n; i++)
         if (tok_op[i])
             ops = 1;
     if (ops) {
-        run_pipeline(args, n);
-        return 0;
+        rc = run_pipeline(args, n);
     } else if (nstrcmp(args[0], "exit") == 0) {
         nputs("Bye.\n");
         sys_exit(0);
     } else if (nstrcmp(args[0], "cd") == 0) {
-        return builtin_cd(n, args);
+        rc = builtin_cd(n, args);
     } else if (nstrcmp(args[0], "help") == 0) {
         builtin_help();
     } else if (nstrcmp(args[0], "history") == 0) {
         builtin_history();
     } else if (nstrcmp(args[0], "clear") == 0) {
         builtin_clear();
+    } else if (nstrcmp(args[0], "command") == 0) {
+        rc = builtin_command(n, args);
     } else {
-        return run_external(args, n);
+        rc = run_external(args, n);
     }
-    return 0;
+    last_status = rc;                     /* what `$?` expands to next */
+    return rc;
 }
 
-static int exec_line(char *ln)
+/* Tokenize and run one `;`-free segment. Tokenizing per segment (rather
+ * than once for the whole line) is what makes `$?` see the previous
+ * segment's status in `false; echo $?`. An empty segment is a no-op and
+ * leaves last_status untouched. */
+static int exec_segment(char *ln)
 {
     static char *args[MAX_ARGS + 1];
     int n = tokenize(ln, args, MAX_ARGS);
@@ -1047,6 +1237,7 @@ static int exec_line(char *ln)
 
     if (n < 0) {
         nputs("nsh: syntax error: unmatched quote or too many tokens\n");
+        last_status = 2;
         return 2;
     }
     if (n == 0)
@@ -1059,42 +1250,78 @@ static int exec_line(char *ln)
     }
     args[n] = 0;
 
-    if (detached)
-        return run_detached(args, n);
+    if (detached) {
+        int rc = run_detached(args, n);
 
-    /* `cmd1; cmd2`: run each `;`-separated segment in order. Segments are
-     * copied to the front of tok_op/args so run_pipeline sees a 0-based
-     * token stream; the originals are restored afterwards. */
-    {
-        int has_semi = 0;
-        for (int i = 0; i < n; i++)
-            if (tok_op[i] && op_kind(args[i]) == 5)
-                has_semi = 1;
-        if (has_semi) {
-            static u8 saved_op[MAX_ARGS + 2];
-            static char *seg[MAX_ARGS + 1];
-            int rc = 0, start = 0;
-
-            for (int i = 0; i <= n; i++) {
-                if (i < n && !(tok_op[i] && op_kind(args[i]) == 5))
-                    continue;
-                if (i > start) {
-                    int m = i - start;
-                    for (int j = 0; j < m; j++) {
-                        seg[j] = args[start + j];
-                        saved_op[j] = tok_op[start + j];
-                    }
-                    seg[m] = 0;
-                    for (int j = 0; j < m; j++)
-                        tok_op[j] = saved_op[j];
-                    rc = exec_simple(seg, m);
-                }
-                start = i + 1;
-            }
-            return rc;
-        }
+        last_status = rc;
+        return rc;
     }
     return exec_simple(args, n);
+}
+
+static int exec_line(char *ln)
+{
+    int rc = 0;
+    char *seg = ln;
+    char *p;
+    char quote = 0;
+
+    /* An unmatched quote anywhere is a syntax error for the whole line:
+     * check before any segment runs. A backslash escapes the next char
+     * only outside quotes, matching tokenize(). */
+    for (p = ln; *p; p++) {
+        if (quote) {
+            if (*p == quote)
+                quote = 0;
+        } else if (*p == '\'' || *p == '"') {
+            quote = *p;
+        } else if (*p == '\\' && p[1]) {
+            p++;
+        }
+    }
+    if (quote) {
+        nputs("nsh: syntax error: unmatched quote or too many tokens\n");
+        last_status = 2;
+        return 2;
+    }
+
+    /* `cmd1; cmd2`: split on unquoted ';' in the raw line and run each
+     * segment in order, so each segment's tokenize() expands `$?` from
+     * the status the previous segment just recorded. A quoted or escaped
+     * ';' stays part of its word, as before. */
+    for (;;) {
+        char *end;
+        int has_text = 0;
+        int more;
+
+        quote = 0;
+        for (end = seg; *end; end++) {
+            if (quote) {
+                has_text = 1;
+                if (*end == quote)
+                    quote = 0;
+            } else if (*end == '\'' || *end == '"') {
+                quote = *end;
+                has_text = 1;
+            } else if (*end == '\\' && end[1]) {
+                end++;
+                has_text = 1;
+            } else if (*end == ';') {
+                break;
+            } else if (*end != ' ' && *end != '\t') {
+                has_text = 1;
+            }
+        }
+        more = (*end == ';');
+        if (more)
+            *end++ = '\0';
+        if (has_text)
+            rc = exec_segment(seg);
+        if (!more)
+            break;
+        seg = end;
+    }
+    return rc;
 }
 
 /* Execute a file of commands. Returns 0 normally, -1 when `path` is absent
