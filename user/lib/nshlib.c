@@ -101,7 +101,7 @@ long sys_spawn2(const char *path, char **argv, int argc)
 
 long sys_waitpid(pid_t pid)
 {
-    return SYSC2(SYS_WAITPID, pid, 0);
+    return SYSC3(SYS_WAITPID, pid, 0, 0);  /* status=legacy, options=0 */
 }
 
 long sys_getpid(void)
